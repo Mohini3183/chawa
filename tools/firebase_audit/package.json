@@ -1,0 +1,12 @@
+{
+  "name": "firebase_audit",
+  "version": "1.0.0",
+  "description": "Firebase Audit and Migration Tool",
+  "main": "firebase_audit.js",
+  "scripts": {
+    "start": "node firebase_audit.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^11.10.1"
+  }
+}

@@ -1,0 +1,17 @@
+{
+    "@@locale": "en",
+    "appTitle": "Chawa",
+    "@appTitle": {
+        "description": "The title of the application"
+    },
+    "welcome": "Welcome to Chawa",
+    "@welcome": {
+        "description": "Welcome greeting"
+    },
+    "login": "Login",
+    "register": "Register",
+    "home": "Home",
+    "search": "Search",
+    "cart": "Cart",
+    "profile": "Profile"
+}

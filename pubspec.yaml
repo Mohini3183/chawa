@@ -1,0 +1,93 @@
+name: chawa
+description: "Chawa — Bangladesh's Trusted E-Commerce Marketplace"
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+
+  # Firebase
+  firebase_core: any
+  firebase_auth: any
+  cloud_firestore: any
+  firebase_app_check: any
+  firebase_messaging: any
+
+  # State management
+  flutter_riverpod: any
+  riverpod_annotation: any
+
+  # Navigation
+  go_router: any
+
+  # Networking
+  dio: any
+  http: ^1.2.0
+
+  # UI/Media
+  cached_network_image: any
+  flutter_cache_manager: any
+  image_picker: ^1.2.3
+  file_picker: ^11.0.3
+  video_player: any
+  flutter_local_notifications: any
+
+  # Storage & Utils
+  shared_preferences: any
+  geolocator: any
+  url_launcher: any
+  intl: any
+  uuid: any
+  crypto: any
+  connectivity_plus: any
+
+  # Charts
+  fl_chart: ^1.2.0
+
+  # Icons
+  image: ^4.8.0
+  preload_page_view: ^0.2.0
+  scratcher: ^2.5.0
+  flutter_staggered_animations: ^1.1.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: any
+  fake_cloud_firestore: ^4.2.0
+  mockito: ^5.6.4
+  build_runner: ^2.15.1
+  flutter_launcher_icons: ^0.14.4
+
+flutter:
+  uses-material-design: true
+  generate: true
+
+  assets:
+    - assets/images/
+
+  # fonts:
+  #   - family: Inter
+  #     fonts:
+  #       - asset: assets/fonts/Inter-Regular.ttf
+  #         weight: 400
+  #       - asset: assets/fonts/Inter-Medium.ttf
+  #         weight: 500
+  #       - asset: assets/fonts/Inter-SemiBold.ttf
+  #         weight: 600
+  #       - asset: assets/fonts/Inter-Bold.ttf
+  #         weight: 700
+  # TODO: Uncomment after downloading Inter font files
+
+flutter_launcher_icons:
+  android: true
+  ios: true
+  image_path: "Apk_Icons/apk_icon.png"
+  adaptive_icon_background: "#000000"
+  adaptive_icon_foreground: "Apk_Icons/apk_icon.png"

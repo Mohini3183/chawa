@@ -1,0 +1,82 @@
+# ==============================================================================
+# Chawa: Design and Development of a Trust-Centered Mobile E-Commerce Application
+# Git Ignore Configuration
+# ==============================================================================
+
+# Miscellaneous & OS Artifacts
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+Thumbs.db
+.atom/
+.build/
+.buildlog/
+.history
+.svn/
+.swiftpm/
+migrate_working_dir/
+hs_err_pid*.log
+replay_pid*.log
+
+# IDE & Editor Project Files
+*.iml
+*.ipr
+*.iws
+.idea/
+.vscode/
+
+# Flutter / Dart / Pub Build & Cache Artifacts
+**/doc/api/
+**/ios/Flutter/.last_build_id
+.dart_tool/
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+/build/
+**/build/
+/android/build/
+/coverage/
+app.*.symbols
+app.*.map.json
+
+# Android Build & Signing Artifacts
+/android/app/debug
+/android/app/profile
+/android/app/release
+/android/.gradle/
+/android/captures/
+/android/local.properties
+*.jks
+*.keystore
+key.properties
+
+# Node.js / Cloudflare Workers / Firebase CLI Caches
+**/node_modules/
+**/.wrangler/
+.firebase/
+tools/firebase_audit/audit_report_*.json
+
+# Sensitive Credentials, Service Accounts & Environment Files
+.env
+.env.*
+!.env.example
+.dev.vars
+**/.dev.vars
+*.pem
+*.key
+*service-account*.json
+*firebase-adminsdk*.json
+chawa-1-firebase-adminsdk*.json
+credentials_archive/
+_protected_credentials/
+
+# Local Archives, Backups & Working Scratchpads
+archive/
+.agents/
+*.zip
+lib.zip
+client_feedback_.md
+prompt_client.md
+Apk_Icons/ChatGPT Image*.png

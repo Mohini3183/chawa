@@ -1,0 +1,721 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // ─── HELPER FUNCTIONS ───
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+    
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    
+    function hasRole(roleName) {
+      return isSignedIn() && (
+        ('role' in request.auth.token && request.auth.token.role == roleName) || 
+        (roleName == 'admin' && (
+          ('email' in request.auth.token && (request.auth.token.email == 'admin@chawa.app' || request.auth.token.email.matches('.*admin.*'))) ||
+          ('admin' in request.auth.token && request.auth.token.admin == true)
+        )) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && (
+          getUserData().get('role', '') == roleName || 
+          (roleName == 'admin' && (
+            getUserData().get('isAdmin', false) == true ||
+            getUserData().get('role', '') == 'admin' ||
+            getUserData().get('authEmail', '') == 'admin@chawa.app' ||
+            getUserData().get('email', '') == 'admin@chawa.app'
+          ))
+        ))
+      );
+    }
+    
+    function isAdmin() {
+      return hasRole('admin');
+    }
+    
+    function isSuperAdmin() {
+      return isAdmin() && (
+        ('email' in request.auth.token && request.auth.token.email == 'admin@chawa.app') ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+         'adminPermissions' in getUserData() && 
+         'super_admin' in getUserData().adminPermissions)
+      );
+    }
+    
+    function hasPermission(perm) {
+      return isSuperAdmin() || isAdmin() || (
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        'adminPermissions' in getUserData() &&
+        perm in getUserData().adminPermissions
+      );
+    }
+    
+    function isAccountActive() {
+      return isSignedIn() && (
+        isAdmin() ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+         getUserData().get('accountStatus', 'active') in ['active', 'approved'])
+      );
+    }
+    
+    function isImmutable(field) {
+      return !(field in request.resource.data) || 
+             request.resource.data[field] == resource.data[field];
+    }
+
+    function hasOnlyFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+    
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function isOnlyUpdating(fields) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
+    }
+    
+    // ─── 1. USERS COLLECTION ───
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isAdmin() || hasPermission('user.manage') || hasPermission('seller.verify');
+      
+      allow create: if isOwner(uid) && (
+                    // Normal customer/guest self-registration (active)
+                    (
+                      request.resource.data.role in ['customer', 'guest'] &&
+                      request.resource.data.accountStatus == 'active' &&
+                      !('adminPermissions' in request.resource.data) &&
+                      !('balance' in request.resource.data) &&
+                      !('earnings' in request.resource.data)
+                    ) ||
+                    // Rider self-registration (pending, awaiting approval)
+                    (
+                      request.resource.data.role == 'rider' &&
+                      request.resource.data.accountStatus == 'pending' &&
+                      request.resource.data.verificationStatus == 'submitted' &&
+                      !('adminPermissions' in request.resource.data) &&
+                      !('balance' in request.resource.data) &&
+                      !('earnings' in request.resource.data) &&
+                      !('activeOrderId' in request.resource.data)
+                    )
+                  );
+                    
+      allow update: if isAccountActive() && (
+                      (isOwner(uid) && 
+                        isImmutable('role') && 
+                        isImmutable('accountStatus') && 
+                        isImmutable('verificationStatus') && 
+                        isImmutable('adminPermissions') && 
+                        isImmutable('balance') && 
+                        isImmutable('earnings') &&
+                        isImmutable('uid')) 
+                      || (isSuperAdmin())
+                      || (isAdmin())
+                      || (hasPermission('user.manage') && 
+                          isImmutable('adminPermissions') &&
+                          isImmutable('uid') &&
+                          isImmutable('authEmail') &&
+                          (isImmutable('role') || (resource.data.role != 'admin' && request.resource.data.role != 'admin'))
+                         )
+                      || (hasPermission('seller.verify') && 
+                          isOnlyUpdating(['role', 'accountStatus', 'verificationStatus', 'suspensionReason', 'sellerId', 'updatedAt']) &&
+                          (request.resource.data.role == resource.data.role || (request.resource.data.role == 'seller' && resource.data.role in ['customer', 'guest'] && request.resource.data.sellerId == uid))
+                         )
+                    );
+                    
+      allow delete: if false; // Anonymization handled via Admin/Worker only
+      
+      // Subcollections
+      match /addresses/{addressId} { allow read, write: if isAccountActive() && isOwner(uid); }
+      match /wishlist/{productId} { allow read, write: if isAccountActive() && isOwner(uid); }
+      match /followedShops/{shopId} { allow read: if isSignedIn(); allow write: if isAccountActive() && isOwner(uid); }
+      match /likedVideos/{videoId} { allow read, write: if isAccountActive() && isOwner(uid); }
+      match /savedVideos/{videoId} { allow read, write: if isAccountActive() && isOwner(uid); }
+      
+      match /notifications/{notificationId} {
+        allow read: if isOwner(uid);
+        allow update: if isAccountActive() && isOwner(uid) && isOnlyUpdating(['isRead']);
+        allow create: if isAccountActive();
+        allow delete: if isAccountActive() && (isAdmin() || isOwner(uid));
+      }
+    }
+
+    // ─── NEW: DEVICE TOKENS ───
+    match /deviceTokens/{uid}/tokens/{tokenId} {
+      allow read, write: if isOwner(uid) && isAccountActive();
+    }
+    
+    // ─── 2. LOGIN ALIASES ───
+    match /loginAliases/{phoneHash} {
+      allow read: if true; // Allowed for client-side registration checks without Worker
+      allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid && hasOnlyFields(['authEmail', 'uid', 'createdAt']) && hasRequiredFields(['authEmail', 'uid', 'createdAt']);
+      allow update, delete: if false;
+    }
+    
+    // ─── 3. SELLER APPLICATIONS ───
+    match /sellerApplications/{appId} {
+      allow read: if isOwner(appId) || isAdmin() || hasPermission('seller.verify');
+      // Allow initial draft creation (on registration) or direct submission
+      allow create: if isAccountActive() && isOwner(appId) && 
+                    request.resource.data.status in ['draft', 'submitted'];
+      allow update: if isAccountActive() && (
+                      (isOwner(appId) && resource.data.status in ['draft', 'moreInfoRequired', 'rejected'] && request.resource.data.status in ['draft', 'submitted'] &&
+                        isOnlyUpdating(['status', 'shopName', 'shopAddress', 'phone', 'fullName', 'nidNumber', 'tradeLicenseNumber', 'submittedAt', 'updatedAt', 'nidFrontImageUrl', 'nidBackImageUrl', 'tradeLicenseImageUrl', 'utilityBillImageUrl', 'businessCardImageUrl', 'email', 'facebookPage', 'website', 'businessType'])
+                      )
+                      || ((isAdmin() || hasPermission('seller.verify')) && isOnlyUpdating(['status', 'reviewedAt', 'approvedAt', 'rejectedAt', 'rejectionReason', 'groundVerificationScheduledAt', 'assignedOfficerId', 'adminComments', 'groundReports', 'updatedAt']))
+                    );
+      allow delete: if false;
+    }
+
+    // ─── 3.5 RIDER PROFILES ───
+    match /riderProfiles/{uid} {
+      allow read: if isAccountActive() || isOwner(uid) || isAdmin() || hasPermission('seller.verify');
+      allow create: if isOwner(uid) && request.resource.data.status in ['draft', 'submitted'];
+      allow update: if (isOwner(uid) && resource.data.status in ['draft', 'moreInfoRequired', 'rejected'] && request.resource.data.status in ['draft', 'submitted'] &&
+                        isOnlyUpdating(['status', 'fullName', 'phone', 'nidNumber', 'vehicleType', 'vehicleRegistration', 'workingZone', 'emergencyContact', 'nidFrontImageUrl', 'nidBackImageUrl', 'updatedAt'])
+                      )
+                      || (isAccountActive() && (isAdmin() || hasPermission('seller.verify')) && isOnlyUpdating(['status', 'rejectionReason', 'updatedAt']))
+                      || (isAccountActive() && isOnlyUpdating(['rating', 'ratingCount', 'completedDeliveries', 'updatedAt']));
+      allow delete: if false;
+    }
+
+    
+    // ─── 4. SHOPS ───
+    match /shops/{shopId} {
+      allow read: if resource.data.status == 'active' || isOwner(resource.data.ownerUid) || isAdmin() || hasPermission('seller.manage');
+      allow create: if isAccountActive() && request.resource.data.ownerUid == request.auth.uid && request.resource.data.status == 'draft';
+      allow update: if isAccountActive() && (
+                      (isOwner(resource.data.ownerUid) && isImmutable('verificationStatus') && isImmutable('verifiedAt') && isImmutable('status'))
+                      || isAdmin() || hasPermission('seller.manage') || hasPermission('seller.verify')
+                      || (
+                           // Customer updating rating after leaving a review
+                           isOnlyUpdating(['ratingAverage', 'ratingCount', 'updatedAt'])
+                         )
+                    );
+      allow delete: if false;
+
+      match /followers/{followerUid} {
+        allow read: if isSignedIn();
+        allow write: if isAccountActive() && (isOwner(followerUid) || isOwner(get(/databases/$(database)/documents/shops/$(shopId)).data.ownerUid) || hasRole('seller'));
+      }
+    }
+    
+    // ─── 5. PRODUCTS ───
+    match /products/{productId} {
+      allow read: if (resource.data.status == 'active' && resource.data.isPublic == true) 
+                  || isOwner(resource.data.sellerUid) 
+                  || isAdmin()
+                  || hasPermission('content.manage');
+                  
+      allow create: if isAccountActive() && hasRole('seller') && 
+                    request.resource.data.sellerUid == request.auth.uid &&
+                    request.resource.data.shopId == request.auth.uid &&
+                    request.resource.data.status == 'draft' &&
+                    request.resource.data.isPublic == false &&
+                    request.resource.data.ratingAverage == 0.0 &&
+                    request.resource.data.ratingCount == 0 &&
+                    request.resource.data.salesCount == 0 &&
+                    request.resource.data.stockQuantity >= 0 &&
+                    hasOnlyFields(['id', 'shopId', 'name', 'nameLower', 'searchTokens', 'categoryId', 'subcategoryId', 'description', 'condition', 'price', 'discountType', 'discountValue', 'finalPrice', 'stockQuantity', 'lowStockThreshold', 'imageAssetIds', 'primaryImageUrl', 'deliveryInfo', 'sellerUid', 'isPublic', 'status', 'ratingAverage', 'ratingCount', 'salesCount', 'createdAt', 'updatedAt']) &&
+                    hasRequiredFields(['id', 'shopId', 'name', 'nameLower', 'searchTokens', 'price', 'finalPrice', 'stockQuantity', 'categoryId', 'sellerUid', 'isPublic', 'status', 'ratingAverage', 'ratingCount', 'salesCount', 'createdAt', 'updatedAt']);
+      
+      allow update: if isAccountActive() && (
+                      (isOwner(resource.data.sellerUid) && isImmutable('sellerUid') && isImmutable('shopId') && isImmutable('ratingCount') && isImmutable('ratingAverage') && isImmutable('salesCount'))
+                      || isAdmin()
+                      || hasPermission('content.manage')
+                      || (
+                           isOnlyUpdating(['stockQuantity', 'salesCount', 'updatedAt', 'lastOrderId']) &&
+                           request.resource.data.stockQuantity >= 0 &&
+                           request.resource.data.stockQuantity < resource.data.stockQuantity &&
+                           existsAfter(/databases/$(database)/documents/orders/$(request.resource.data.lastOrderId)) &&
+                           getAfter(/databases/$(database)/documents/orders/$(request.resource.data.lastOrderId)).data.customerId == request.auth.uid &&
+                           getAfter(/databases/$(database)/documents/orders/$(request.resource.data.lastOrderId)).data.status == 'placed'
+                         )
+                      || (
+                            // Stock restoration: customer cancels, seller rejects, or admin cancels
+                            isOnlyUpdating(['stockQuantity', 'updatedAt', 'lastCancelledOrderId']) &&
+                            request.resource.data.stockQuantity > resource.data.stockQuantity &&
+                            existsAfter(/databases/$(database)/documents/orders/$(request.resource.data.lastCancelledOrderId)) &&
+                            getAfter(/databases/$(database)/documents/orders/$(request.resource.data.lastCancelledOrderId)).data.stockRestored == true &&
+                            getAfter(/databases/$(database)/documents/orders/$(request.resource.data.lastCancelledOrderId)).data.status in ['cancelled', 'rejected', 'adminCancelled'] &&
+                            // Authorized actors: customer-owned order OR seller-owned order OR admin
+                            (
+                              getAfter(/databases/$(database)/documents/orders/$(request.resource.data.lastCancelledOrderId)).data.customerId == request.auth.uid ||
+                              getAfter(/databases/$(database)/documents/orders/$(request.resource.data.lastCancelledOrderId)).data.sellerId == request.auth.uid ||
+                              isAdmin() ||
+                              hasPermission('order.manage')
+                            )
+                          )
+                      || (
+                           // Customer updating rating after leaving a review
+                           isOnlyUpdating(['ratingAverage', 'ratingCount', 'updatedAt'])
+                         )
+                    );
+                    
+      allow delete: if isAccountActive() && (isOwner(resource.data.sellerUid) || isAdmin() || hasPermission('content.manage'));
+    }
+    
+    // ─── 5.5 CATEGORIES ───
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow create, update, delete: if isAccountActive() && (isAdmin() || hasPermission('content.manage') || hasPermission('settings.manage') || hasPermission('category.manage'));
+    }
+    
+    // ─── 6. VIDEOS ───
+    match /videos/{videoId} {
+      allow read: if (resource == null) || (resource.data.status == 'approved' && resource.data.visibility == 'public') || (isSignedIn() && (isOwner(resource.data.shopId) || isOwner(resource.data.sellerUid) || isAdmin() || hasPermission('content.manage')));
+      allow create: if isAccountActive() && 
+                    (request.resource.data.shopId == request.auth.uid || request.resource.data.sellerUid == request.auth.uid) && 
+                    request.resource.data.status in ['pending', 'approved'] &&
+                    request.resource.data.thumbnailUrl is string && request.resource.data.thumbnailUrl.size() > 0 &&
+                    !('likesCount' in request.resource.data) &&
+                    !('viewsCount' in request.resource.data) &&
+                    !('savesCount' in request.resource.data) &&
+                    !('sharesCount' in request.resource.data) &&
+                    hasRequiredFields(['shopId', 'sellerUid', 'status', 'visibility', 'videoUrl', 'thumbnailUrl', 'caption', 'createdAt']);
+                    
+      allow update: if isAccountActive() && (
+                      ((isOwner(resource.data.shopId) || isOwner(resource.data.sellerUid)) && 
+                       isImmutable('shopId') && isImmutable('sellerUid') && isImmutable('status') &&
+                       isImmutable('likesCount') && isImmutable('viewsCount') && isImmutable('savesCount') && isImmutable('sharesCount')
+                      )
+                      || isAdmin()
+                      || hasPermission('content.manage')
+                      // 4. Secure transaction-based counters for users
+                      || (isOnlyUpdating(['likesCount']) && (request.resource.data.likesCount == resource.data.get('likesCount', 0) + 1 || request.resource.data.likesCount == resource.data.get('likesCount', 0) - 1))
+                      || (isOnlyUpdating(['savesCount']) && (request.resource.data.savesCount == resource.data.get('savesCount', 0) + 1 || request.resource.data.savesCount == resource.data.get('savesCount', 0) - 1))
+                      || (isOnlyUpdating(['sharesCount']) && request.resource.data.sharesCount == resource.data.get('sharesCount', 0) + 1)
+                      || (isOnlyUpdating(['viewsCount']) && request.resource.data.viewsCount == resource.data.get('viewsCount', 0) + 1)
+                    );
+      allow delete: if isAccountActive() && (isOwner(resource.data.shopId) || isOwner(resource.data.sellerUid) || isAdmin() || hasPermission('content.manage'));
+    }
+    
+    // ─── 6.5 MEDIA TRACKING ───
+    match /media/{mediaId} {
+      allow read: if isAccountActive() && isOwner(resource.data.ownerUid);
+      allow create: if isAccountActive() && isOwner(request.resource.data.ownerUid);
+      allow update, delete: if false;
+    }
+
+    // ─── 7. ORDERS & DELIVERY REQUESTS ───
+    match /orders/{orderId} {
+      function isOrderParticipant() {
+        return isSignedIn() && (
+          isAdmin() ||
+          hasPermission('order.manage') ||
+          request.auth.uid == resource.data.customerId ||
+          request.auth.uid == resource.data.sellerId ||
+          (resource.data.shopSnapshot != null && request.auth.uid == resource.data.shopSnapshot.get('ownerUid', '')) ||
+          request.auth.uid == resource.data.get('riderId', null) ||
+          (hasRole('rider') && resource.data.status in ['readyForPickup', 'packed'] && (!('riderId' in resource.data) || resource.data.riderId == null))
+        );
+      }
+      
+      allow get: if isOrderParticipant();
+      allow list: if isAccountActive() && (
+        isAdmin() ||
+        hasPermission('order.manage') ||
+        (isSignedIn() && (
+          request.auth.uid == resource.data.customerId ||
+          request.auth.uid == resource.data.sellerId ||
+          (resource.data.shopSnapshot != null && request.auth.uid == resource.data.shopSnapshot.get('ownerUid', '')) ||
+          request.auth.uid == resource.data.get('riderId', null) ||
+          (hasRole('rider') && resource.data.status in ['readyForPickup', 'packed'])
+        ))
+      );
+      
+      allow create: if isAccountActive() &&
+                    request.resource.data.customerId == request.auth.uid &&
+                    request.resource.data.status == 'placed' &&
+                    request.resource.data.stockRestored == false &&
+                    !('riderId' in request.resource.data) &&
+                    request.resource.data.paymentStatus in ['unpaid', 'pending'] &&
+                    request.resource.data.subtotal >= 0 &&
+                    request.resource.data.deliveryFee >= 0 &&
+                    request.resource.data.totalAmount >= 0 &&
+                    hasOnlyFields(['id', 'customerId', 'shopId', 'sellerId', 'shopSnapshot', 'customerSnapshot', 'deliveryAddress', 'paymentDetails', 'items', 'subtotal', 'deliveryFee', 'discount', 'totalAmount', 'commissionRate', 'commissionAmount', 'sellerNet', 'riderEarning', 'paymentMethod', 'paymentStatus', 'status', 'createdAt', 'updatedAt', 'statusTimestamps', 'stockRestored']) &&
+                    hasRequiredFields(['id', 'customerId', 'shopId', 'sellerId', 'shopSnapshot', 'customerSnapshot', 'deliveryAddress', 'items', 'subtotal', 'deliveryFee', 'totalAmount', 'commissionRate', 'commissionAmount', 'sellerNet', 'riderEarning', 'paymentMethod', 'paymentStatus', 'status', 'createdAt', 'updatedAt', 'statusTimestamps', 'stockRestored']);
+                    
+      allow update: if isAccountActive() && (
+        // ── Customer transitions ──────────────────────────────────────────
+        (request.auth.uid == resource.data.customerId &&
+          isImmutable('totalAmount') && isImmutable('shopSnapshot') &&
+          isImmutable('items') && isImmutable('deliveryFee') &&
+          isImmutable('customerId') && isImmutable('sellerId') &&
+          isImmutable('commissionAmount') && isImmutable('sellerNet') &&
+          isImmutable('riderEarning') && isImmutable('subtotal') && (
+
+          // Customer cancels a placed order (stock will be restored atomically)
+          (resource.data.status == 'placed' &&
+            request.resource.data.status == 'cancelled' &&
+            isImmutable('paymentStatus') &&
+            isOnlyUpdating(['status', 'updatedAt', 'statusTimestamps', 'stockRestored']) &&
+            request.resource.data.stockRestored == true &&
+            resource.data.stockRestored == false
+          ) ||
+
+          // Customer confirms delivery (delivered → completed)
+          (resource.data.status == 'delivered' &&
+            request.resource.data.status == 'completed' &&
+            isImmutable('paymentStatus') &&
+            isOnlyUpdating(['status', 'updatedAt', 'statusTimestamps'])
+          ) ||
+
+          // R3-013: Mock gateway writes mockPaid or mockFailed (NOT plain 'paid')
+          // COD orders never use this path (paymentMethod immutable).
+          (resource.data.status == 'placed' &&
+            isImmutable('status') &&
+            resource.data.paymentMethod == 'onlineGateway' &&
+            request.resource.data.paymentStatus in ['mockPaid', 'mockFailed'] &&
+            isOnlyUpdating(['paymentStatus', 'paymentDetails', 'updatedAt'])
+          )
+        )) ||
+
+        // ── Seller transitions ────────────────────────────────────────────
+        ((request.auth.uid == resource.data.sellerId || (resource.data.shopSnapshot != null && request.auth.uid == resource.data.shopSnapshot.get('ownerUid', ''))) &&
+          isImmutable('totalAmount') && isImmutable('shopSnapshot') &&
+          isImmutable('items') && isImmutable('deliveryFee') &&
+          isImmutable('customerId') && isImmutable('sellerId') &&
+          isImmutable('commissionAmount') && isImmutable('sellerNet') &&
+          isImmutable('riderEarning') && isImmutable('subtotal') && (
+
+          // Seller accepts or rejects a placed order (no reason/timestamp on accept)
+          (resource.data.status == 'placed' &&
+            request.resource.data.status == 'accepted' &&
+            isOnlyUpdating(['status', 'updatedAt', 'statusTimestamps'])
+          ) ||
+
+          // R3-005: Seller rejects — allowed to write rejectionReason + rejectedAt
+          (resource.data.status == 'placed' &&
+            request.resource.data.status == 'rejected' &&
+            isOnlyUpdating(['status', 'rejectionReason', 'rejectedAt', 'stockRestored', 'updatedAt', 'statusTimestamps'])
+          ) ||
+
+          // Seller packs an accepted order
+          (resource.data.status == 'accepted' &&
+            request.resource.data.status == 'packed' &&
+            isOnlyUpdating(['status', 'updatedAt', 'statusTimestamps'])
+          ) ||
+
+          // Seller marks as ready for pickup (from packed OR directly from accepted)
+          (resource.data.status in ['packed', 'accepted'] &&
+            request.resource.data.status == 'readyForPickup' &&
+            isOnlyUpdating(['status', 'updatedAt', 'statusTimestamps']))
+        )) ||
+
+        // ── Rider transitions ─────────────────────────────────────────────
+        (hasRole('rider') &&
+          isImmutable('totalAmount') && isImmutable('shopSnapshot') &&
+          isImmutable('items') && isImmutable('deliveryFee') &&
+          isImmutable('customerId') && isImmutable('sellerId') &&
+          isImmutable('commissionAmount') && isImmutable('sellerNet') &&
+          isImmutable('riderEarning') && isImmutable('subtotal') && (
+
+          // Rider claims order (readyForPickup → riderAssigned)
+          ((!('riderId' in resource.data) || resource.data.riderId == null) &&
+            request.resource.data.riderId == request.auth.uid &&
+            request.resource.data.status == 'riderAssigned' &&
+            isOnlyUpdating(['status', 'updatedAt', 'statusTimestamps', 'riderId'])
+          ) ||
+
+          // Rider picks up
+          (resource.data.riderId == request.auth.uid &&
+            resource.data.status == 'riderAssigned' &&
+            request.resource.data.status == 'pickedUp' &&
+            isOnlyUpdating(['status', 'updatedAt', 'statusTimestamps'])
+          ) ||
+
+          // Rider out for delivery
+          (resource.data.riderId == request.auth.uid &&
+            resource.data.status == 'pickedUp' &&
+            request.resource.data.status == 'outForDelivery' &&
+            isOnlyUpdating(['status', 'updatedAt', 'statusTimestamps'])
+          ) ||
+
+          // Rider completes delivery (from outForDelivery OR directly from pickedUp when already at customer)
+          (resource.data.riderId == request.auth.uid &&
+            resource.data.status in ['pickedUp', 'outForDelivery'] &&
+            request.resource.data.status in ['delivered', 'completed'] &&
+            isOnlyUpdating(['status', 'deliveredAt', 'paymentStatus', 'updatedAt', 'statusTimestamps'])
+          )
+        )) ||
+
+        // ── Admin: cancel any non-terminal order ──────────────────────────
+        isAdmin() ||
+        hasPermission('order.manage')
+      );
+      
+      allow delete: if false;
+    }
+
+    match /deliveryRequests/{reqId} {
+      // Riders see open requests; sellers see their own; admins see all
+      allow read: if isAccountActive() && (
+        hasRole('rider') ||
+        isAdmin() ||
+        hasPermission('order.manage') ||
+        isOwner(resource.data.sellerId)
+      );
+      // R3-006: Canonical schema — sellerId is required on create
+      allow create: if isAccountActive() &&
+        (isOwner(request.resource.data.sellerId) || isOwner(request.resource.data.get('shopId', '')) || isAdmin()) &&
+        hasOnlyFields(['orderId', 'sellerId', 'shopId', 'status', 'createdAt', 'updatedAt', 'pickupAddress', 'deliveryAddress']) &&
+        hasRequiredFields(['orderId', 'sellerId', 'shopId', 'status', 'createdAt', 'updatedAt']);
+      allow update: if isAccountActive() && (
+        // Seller can update status (e.g. cancel before rider picks up)
+        (isOwner(resource.data.sellerId) && isOnlyUpdating(['status', 'updatedAt'])) ||
+        isAdmin() ||
+        hasPermission('order.manage') ||
+        // R3-006: Rider atomically claims an open request
+        (hasRole('rider') &&
+          resource.data.status == 'open' &&
+          request.resource.data.status == 'assigned' &&
+          request.resource.data.riderId == request.auth.uid &&
+          isOnlyUpdating(['status', 'riderId', 'updatedAt'])) ||
+        // Rider progress update (e.g. delivered, pickedUp, completed)
+        (hasRole('rider') &&
+          resource.data.riderId == request.auth.uid &&
+          request.resource.data.status in ['pickedUp', 'delivered', 'completed'] &&
+          isOnlyUpdating(['status', 'updatedAt']))
+      );
+      allow delete: if false;
+    }
+    
+    // ─── 8. CONVERSATIONS & MESSAGES ───
+    match /conversations/{convId} {
+      allow read: if isAccountActive() && (
+        resource == null ||
+        request.auth.uid in resource.data.participantIds ||
+        request.auth.uid == resource.data.get('contextMetadata', {}).get('sellerUid', '') ||
+        request.auth.uid == resource.data.get('contextMetadata', {}).get('customerId', '') ||
+        request.auth.uid == resource.data.get('contextMetadata', {}).get('riderId', '') ||
+        isAdmin() ||
+        hasPermission('support.manage')
+      );
+      
+      allow create: if isAccountActive() && 
+                    (request.auth.uid in request.resource.data.participantIds || isAdmin()) &&
+                    hasOnlyFields(['id', 'participantIds', 'participantDetails', 'status', 'createdAt', 'updatedAt', 'lastMessage', 'lastSenderId', 'lastMessageType', 'contextType', 'contextId', 'contextMetadata']) &&
+                    hasRequiredFields(['participantIds', 'participantDetails', 'status', 'createdAt', 'updatedAt', 'lastMessage', 'lastSenderId']);
+                    
+      allow update: if isAccountActive() && (
+                    ((request.auth.uid in resource.data.participantIds ||
+                      request.auth.uid == resource.data.get('contextMetadata', {}).get('sellerUid', '') ||
+                      request.auth.uid == resource.data.get('contextMetadata', {}).get('customerId', '') ||
+                      request.auth.uid == resource.data.get('contextMetadata', {}).get('riderId', '')) && 
+                     (!('status' in resource.data) || resource.data.status != 'blocked') &&
+                     isOnlyUpdating(['lastMessage', 'lastSenderId', 'lastMessageType', 'contextType', 'contextId', 'contextMetadata', 'updatedAt', 'status']))
+                    || isAdmin() || hasPermission('support.manage')
+                    );
+      
+      allow delete: if isAccountActive() && (isAdmin() || hasPermission('support.manage'));
+
+      match /messages/{msgId} {
+        allow read: if isAccountActive() && (
+          request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participantIds ||
+          request.auth.uid == get(/databases/$(database)/documents/conversations/$(convId)).data.get('contextMetadata', {}).get('sellerUid', '') ||
+          request.auth.uid == get(/databases/$(database)/documents/conversations/$(convId)).data.get('contextMetadata', {}).get('customerId', '') ||
+          request.auth.uid == get(/databases/$(database)/documents/conversations/$(convId)).data.get('contextMetadata', {}).get('riderId', '') ||
+          isAdmin() ||
+          hasPermission('support.manage')
+        );
+        
+        allow create: if isAccountActive() && 
+                      (request.auth.uid in get(/databases/$(database)/documents/conversations/$(convId)).data.participantIds ||
+                       request.auth.uid == get(/databases/$(database)/documents/conversations/$(convId)).data.get('contextMetadata', {}).get('sellerUid', '') ||
+                       request.auth.uid == get(/databases/$(database)/documents/conversations/$(convId)).data.get('contextMetadata', {}).get('customerId', '') ||
+                       request.auth.uid == get(/databases/$(database)/documents/conversations/$(convId)).data.get('contextMetadata', {}).get('riderId', '') ||
+                       isAdmin()) &&
+                      request.resource.data.senderId == request.auth.uid &&
+                      request.resource.data.threadId == convId &&
+                      (!('status' in get(/databases/$(database)/documents/conversations/$(convId)).data) || get(/databases/$(database)/documents/conversations/$(convId)).data.status != 'blocked') &&
+                      hasOnlyFields(['id', 'threadId', 'senderId', 'senderName', 'senderRole', 'text', 'imageUrl', 'messageType', 'productMetadata', 'orderMetadata', 'createdAt']) && 
+                      hasRequiredFields(['threadId', 'senderId', 'text', 'createdAt']);
+                      
+        allow update, delete: if isAccountActive() && (isAdmin() || hasPermission('support.manage'));
+      }
+    }
+
+    // ─── 9. REVIEWS ───
+    match /reviews/{reviewId} {
+      allow read: if true;
+      allow create: if isAccountActive() && 
+                    request.resource.data.customerId == request.auth.uid;
+      allow update: if isAccountActive() && (isOwner(resource.data.customerId) || hasPermission('content.manage') || isAdmin());
+      allow delete: if isAccountActive() && (isAdmin() || hasPermission('content.manage'));
+    }
+    
+    // ─── 10. BANNERS, PROMOTIONS, MEDIA ───
+    match /banners/{bannerId} {
+      allow read: if true;
+      allow write: if isAccountActive() && (isAdmin() || hasPermission('promotion.manage'));
+    }
+    
+    match /promotions/{promoId} {
+      allow read: if resource == null || resource.data.status == 'active' || isOwner(resource.data.ownerId) || isAdmin() || hasPermission('promotion.manage');
+      allow create: if isAccountActive() && (
+                      (hasRole('seller') && request.resource.data.ownerId == request.auth.uid && request.resource.data.ownerType == 'seller') ||
+                      isAdmin() ||
+                      hasPermission('promotion.manage')
+                    );
+      allow update: if isAccountActive() && (
+                      (hasRole('seller') && isOwner(resource.data.ownerId) && isImmutable('ownerId') && isImmutable('ownerType')) ||
+                      isAdmin() ||
+                      hasPermission('promotion.manage')
+                    );
+      allow delete: if isAccountActive() && (
+                      (hasRole('seller') && isOwner(resource.data.ownerId)) ||
+                      isAdmin() ||
+                      hasPermission('promotion.manage')
+                    );
+    }
+
+    match /mediaAssets/{assetId} {
+      allow read: if true;
+      allow create: if isAccountActive() && request.resource.data.ownerUid == request.auth.uid;
+      allow update: if isAccountActive() && isOwner(resource.data.ownerUid) && isImmutable('ownerUid');
+      allow delete: if isAccountActive() && (isOwner(resource.data.ownerUid) || isAdmin() || hasPermission('content.manage'));
+    }
+
+    // ─── 10.5 WALLETS & TRANSACTIONS ───
+    match /wallets/{userId} {
+      allow read: if isAccountActive() && (isOwner(userId) || isAdmin() || hasPermission('finance.manage'));
+      allow create: if isAccountActive() && isOwner(userId) &&
+                    request.resource.data.availableBalance == 0.0 &&
+                    request.resource.data.pendingClearance == 0.0 &&
+                    request.resource.data.totalEarned == 0.0;
+      allow update: if isAccountActive() && (
+                      (isOwner(userId) && 
+                       isOnlyUpdating(['availableBalance', 'pendingClearance', 'updatedAt']) &&
+                       request.resource.data.availableBalance >= 0.0 &&
+                       request.resource.data.availableBalance + request.resource.data.pendingClearance == resource.data.availableBalance + resource.data.pendingClearance
+                      ) ||
+                      isAdmin() ||
+                      hasPermission('finance.manage')
+                    );
+      allow delete: if false;
+    }
+
+    match /transactions/{txId} {
+      allow read: if isAccountActive() && (isOwner(resource.data.walletId) || isAdmin() || hasPermission('finance.manage'));
+      allow create: if isAccountActive() && (
+                      (isOwner(request.resource.data.walletId) &&
+                       request.resource.data.type == 'withdrawal' &&
+                       request.resource.data.status == 'pending' &&
+                       request.resource.data.amount > 0
+                      ) ||
+                      isAdmin() ||
+                      hasPermission('finance.manage')
+                    );
+      allow update: if isAccountActive() && (isAdmin() || hasPermission('finance.manage'));
+      allow delete: if false;
+    }
+    
+    // ─── 11. ADMIN, SETTINGS & AUDIT LOGS ───
+    match /platformSettings/{docId} {
+      allow read: if true;
+      allow write: if isAccountActive() && (isAdmin() || hasPermission('settings.manage'));
+    }
+    
+    match /adminRoleTemplates/{roleId} {
+      allow read: if isAccountActive() && isAdmin();
+      allow write: if isAccountActive() && isSuperAdmin();
+    }
+    
+    match /adminInvites/{inviteId} {
+      allow get: if true;
+      allow list: if isAccountActive() && isAdmin();
+      allow create: if isAccountActive() && isAdmin();
+      allow update: if false; // Only Worker can update invites via REST API
+      allow delete: if isAccountActive() && isSuperAdmin();
+    }
+    
+    match /auditLogs/{logId} {
+      allow read: if isAccountActive() && (isAdmin() || hasPermission('audit.view'));
+      allow create: if isAccountActive() && (
+        isAdmin() ||
+        hasRole('worker') ||
+        hasPermission('seller.verify') ||
+        hasPermission('rider.verify') ||
+        hasPermission('content.manage') ||
+        hasPermission('user.manage') ||
+        hasPermission('order.manage') ||
+        hasPermission('support.manage') ||
+        hasPermission('promotion.manage')
+      );
+      allow update, delete: if false;
+    }
+    
+    match /clientLogs/{logId} {
+      allow read: if isAccountActive() && (isAdmin() || hasPermission('system.view'));
+      allow create: if false; // Only allow workers to log these, or remove unauthenticated unlimited writes
+      allow update, delete: if false;
+    }
+
+    match /broadcastRequests/{reqId} {
+      allow read: if isAccountActive() && (isAdmin() || hasPermission('system.view'));
+      allow create: if isAccountActive() && (isAdmin() || hasPermission('system.view')) &&
+        request.resource.data.adminId == request.auth.uid &&
+        request.resource.data.status == 'queued' &&
+        hasOnlyFields(['title', 'body', 'targetRole', 'isUrgent', 'createdAt', 'adminId', 'status']) &&
+        hasRequiredFields(['title', 'body', 'targetRole', 'isUrgent', 'createdAt', 'adminId', 'status']);
+      allow update, delete: if false; // Worker handles updates
+    }
+
+    match /accountDeletionRequests/{reqId} {
+      allow create: if isAccountActive() && reqId == request.auth.uid && request.resource.data.uid == request.auth.uid && hasOnlyFields(['uid', 'status', 'createdAt']) && hasRequiredFields(['uid', 'status', 'createdAt']);
+      allow read, update, delete: if false;
+    }
+    
+    // ─── 12. REPORTS & SUPPORT ───
+    match /reports/{reportId} {
+      allow create: if isAccountActive() && request.resource.data.reporterId == request.auth.uid && hasOnlyFields(['reporterId', 'targetId', 'targetType', 'reason', 'status', 'createdAt', 'updatedAt']) && hasRequiredFields(['reporterId', 'targetId', 'targetType', 'reason', 'status', 'createdAt', 'updatedAt']);
+      allow read, delete: if isAccountActive() && (isAdmin() || hasPermission('support.manage'));
+      allow update: if isAccountActive() && (isAdmin() || hasPermission('support.manage')) && isOnlyUpdating(['status', 'assignedTo', 'updatedAt', 'resolvedAt', 'adminNotes']);
+    }
+
+    match /disputes/{disputeId} {
+      allow create: if isAccountActive() && request.resource.data.reporterId == request.auth.uid;
+      allow read, delete: if isAccountActive() && (isAdmin() || hasPermission('support.manage'));
+      allow update: if isAccountActive() && (isAdmin() || hasPermission('support.manage')) && isOnlyUpdating(['status', 'assignedTo', 'updatedAt', 'resolvedAt', 'adminNotes']);
+    }
+
+    match /complaints/{complaintId} {
+      allow create: if isAccountActive() && (
+        request.resource.data.get('reporterId', '') == request.auth.uid ||
+        request.resource.data.get('userId', '') == request.auth.uid ||
+        request.resource.data.get('customerId', '') == request.auth.uid
+      );
+      allow read, delete: if isAccountActive() && (isAdmin() || hasPermission('support.manage') || hasPermission('content.manage'));
+      allow update: if isAccountActive() && (isAdmin() || hasPermission('support.manage') || hasPermission('content.manage')) && isOnlyUpdating(['status', 'assignedTo', 'updatedAt', 'resolvedAt', 'adminNotes']);
+    }
+
+    match /supportTickets/{ticketId} {
+      allow create: if isAccountActive() && (
+        request.resource.data.get('customerId', '') == request.auth.uid ||
+        request.resource.data.get('userId', '') == request.auth.uid
+      );
+      allow read: if isAccountActive() && (isOwner(resource.data.get('customerId', '')) || isOwner(resource.data.get('userId', '')) || isAdmin() || hasPermission('support.manage') || hasPermission('content.manage'));
+      allow update: if isAccountActive() && (isAdmin() || hasPermission('support.manage') || hasPermission('content.manage')) && isOnlyUpdating(['status', 'assignedTo', 'updatedAt', 'resolvedAt', 'adminNotes']);
+      allow delete: if isAccountActive() && (isAdmin() || hasPermission('support.manage') || hasPermission('content.manage'));
+
+      match /messages/{msgId} {
+        allow read: if isAccountActive() && (isOwner(get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.customerId) || hasPermission('support.manage'));
+        allow create: if isAccountActive() && 
+                      (isOwner(get(/databases/$(database)/documents/supportTickets/$(ticketId)).data.customerId) || hasPermission('support.manage')) &&
+                      request.resource.data.senderId == request.auth.uid;
+      }
+    }
+
+    match /groundVerifications/{id} {
+      allow read, write: if isAccountActive() && (isAdmin() || hasPermission('seller.verify'));
+    }
+  }
+}
+

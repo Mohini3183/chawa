@@ -1,0 +1,12 @@
+name = "chawa-api"
+main = "src/index.ts"
+compatibility_date = "2024-09-23"
+compatibility_flags = [ "nodejs_compat" ]
+
+# Secrets should be added via: wrangler secret put <NAME>
+# - CLOUDINARY_CLOUD_NAME
+# - CLOUDINARY_API_KEY
+# - CLOUDINARY_API_SECRET
+# - FIREBASE_PROJECT_ID
+# - FIREBASE_SERVICE_ACCOUNT_CLIENT_EMAIL
+# - FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY

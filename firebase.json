@@ -1,0 +1,41 @@
+{
+  "flutter": {
+    "platforms": {
+      "android": {
+        "default": {
+          "projectId": "chawa-1",
+          "appId": "1:15967563010:android:81c4b632055848b6b8e61b",
+          "fileOutput": "android/app/google-services.json"
+        }
+      },
+      "dart": {
+        "lib/firebase_options.dart": {
+          "projectId": "chawa-1",
+          "configurations": {
+            "android": "1:15967563010:android:81c4b632055848b6b8e61b",
+            "ios": "1:15967563010:ios:03fd3479f17709d5b8e61b",
+            "web": "1:15967563010:web:302b5d7f8d662002b8e61b"
+          }
+        }
+      }
+    }
+  },
+  "firestore": {
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  },
+  "hosting": {
+    "public": "build/web",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "rewrites": [
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ]
+  }
+}
